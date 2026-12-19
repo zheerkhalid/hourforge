@@ -3,6 +3,14 @@
 What changed in each version of HourForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-19
+
+Your recorded time and your settings are used as they are.
+
+### Changed
+
+- Updated dependencies: security fixes (serde_json, url) and replacements for yanked crate versions (serde, pin-project-lite, owned_ttf_parser). HourForge works exactly as before.
+
 ## [1.1.0] - 2026-11-24
 
 Your recorded time and your settings from 1.0.0 are used as they are. Nothing needs converting.
