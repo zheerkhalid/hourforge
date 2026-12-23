@@ -257,6 +257,9 @@ pub struct App {
     pub(super) dialog: Option<Dialog>,
     /// Whether the "what were you doing?" question may open by itself.
     pub(super) away_prompt: bool,
+    /// What is typed and picked in the "Welcome back" question.
+    pub(super) away_note: String,
+    pub(super) away_project: Option<String>,
     pub(super) about_open: bool,
     pub(super) toasts: Vec<Toast>,
     pub(super) logo: Option<TextureHandle>,
@@ -351,6 +354,8 @@ impl App {
             icons: Icons::default(),
             dialog: None,
             away_prompt: true,
+            away_note: String::new(),
+            away_project: None,
             about_open: false,
             toasts: Vec::new(),
             logo,
@@ -520,7 +525,13 @@ impl App {
             Err(_) => Err(std::io::Error::other("the store is not available")),
         };
         match result {
-            Ok(value) => Some(value),
+            Ok(value) => {
+                // The block being recorded right now may have been changed.
+                if self.control_available() {
+                    self.send(Cmd::Recheck);
+                }
+                Some(value)
+            }
             Err(e) => {
                 self.toast(format!("Could not save: {e}"), true);
                 None
@@ -582,24 +593,19 @@ impl App {
                 });
             }
             Cmd::StopFocus => status.focus = None,
-            Cmd::LabelAway { id, label } => {
+            Cmd::LabelAway {
+                id,
+                label,
+                note,
+                project,
+            } => {
                 status.returned.retain(|r| r.id != id);
                 drop(status);
                 if let Ok(mut store) = self.shared.store.lock() {
-                    match label {
-                        None => {
-                            let _ = store.delete(id);
-                        }
-                        Some(label) => {
-                            if let Some(mut b) = store.get(id) {
-                                b.away = label;
-                                let _ = store.put(&b);
-                            }
-                        }
-                    }
+                    let _ = crate::engine::label_away(&mut store, id, label, &note, project);
                 }
             }
-            Cmd::Settings(_) | Cmd::Flush => {}
+            Cmd::Settings(_) | Cmd::Flush | Cmd::Recheck => {}
         }
     }
 
@@ -751,6 +757,10 @@ impl App {
             }
             TrackState::Off => (p.faint, "Not tracking".to_string()),
         };
+        let (color, text) = match &self.status.save_error {
+            Some(_) => (p.danger, "Not saving: disk problem".to_string()),
+            None => (color, text),
+        };
         let width = widgets::text_width(ui, &text, semibold(12.5), 230.0);
         let size = vec2(width + 34.0, 26.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
@@ -763,9 +773,12 @@ impl App {
             egui::pos2(rect.left() + 23.0 + width + 1.0, rect.bottom()),
         );
         widgets::text_in(ui, text_rect, &text, semibold(12.5), color);
-        resp.on_hover_text(
-            "What the tracker is doing right now. Everything it records stays in a folder on this PC.",
-        );
+        resp.on_hover_text(match &self.status.save_error {
+            Some(e) => format!(
+                "Recorded time could not be written ({e}). HourForge keeps trying; finished blocks are kept in memory until it works."
+            ),
+            None => "What the tracker is doing right now. Everything it records stays in a folder on this PC.".to_string(),
+        });
     }
 
     fn header(&mut self, ctx: &egui::Context) {

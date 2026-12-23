@@ -51,6 +51,10 @@ pub struct Status {
     pub focus: Option<RunningFocus>,
     /// Absences waiting for "what were you doing?", oldest first.
     pub returned: Vec<Returned>,
+    /// Why recorded time could not be written; `None` when all is well.
+    pub save_error: Option<String>,
+    /// Another program already uses the timer hotkey.
+    pub hotkey_taken: bool,
 }
 
 /// What the tracker knows about a program it has seen.
@@ -83,7 +87,13 @@ pub enum Cmd {
     LabelAway {
         id: BlockId,
         label: Option<AwayLabel>,
+        /// What it was, in the user's words; empty leaves the note alone.
+        note: String,
+        /// The project it belongs to; `None` leaves that alone.
+        project: Option<String>,
     },
+    /// Stored blocks were changed in the window.
+    Recheck,
     /// The settings were changed in the window.
     Settings(Box<Settings>),
     /// Write everything to disk now.
@@ -132,6 +142,30 @@ impl Shared {
     }
 }
 
+/// Stores the answer to "what were you doing while away?".
+pub fn label_away(
+    store: &mut Store,
+    id: BlockId,
+    label: Option<AwayLabel>,
+    note: &str,
+    project: Option<String>,
+) -> std::io::Result<()> {
+    let Some(label) = label else {
+        return store.delete(id).map(|_| ());
+    };
+    let Some(mut block) = store.get(id) else {
+        return Ok(());
+    };
+    block.away = label;
+    if !note.trim().is_empty() {
+        block.note = note.trim().to_string();
+    }
+    if project.is_some() && label.counts_as_work() {
+        block.project = project;
+    }
+    store.put(&block)
+}
+
 /// Something that accepts commands: the tracker thread, or the stand-in used
 /// in demo mode.
 pub trait Control: Send + Sync {
@@ -158,5 +192,41 @@ pub fn save_apps(shared: &Shared) {
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, apps_path(&shared.dir));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Block, Kind};
+
+    #[test]
+    fn away_answers() {
+        let mut store = Store::in_memory();
+        let away = Block {
+            id: 1,
+            start: 1_790_000_000,
+            end: 1_790_003_600,
+            kind: Kind::Away,
+            ..Default::default()
+        };
+        store.put(&away).unwrap();
+        let project = Some("atlas".to_string());
+        label_away(
+            &mut store,
+            1,
+            Some(AwayLabel::Meeting),
+            " Kick-off ",
+            project.clone(),
+        )
+        .unwrap();
+        let b = store.get(1).unwrap();
+        assert_eq!((b.away, b.note.as_str()), (AwayLabel::Meeting, "Kick-off"));
+        assert_eq!(b.project, project);
+        // An answer without a text keeps the note.
+        label_away(&mut store, 1, Some(AwayLabel::Call), "", None).unwrap();
+        assert_eq!(store.get(1).unwrap().note, "Kick-off");
+        label_away(&mut store, 1, None, "", None).unwrap();
+        assert!(store.get(1).is_none());
     }
 }

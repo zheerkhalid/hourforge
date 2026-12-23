@@ -354,6 +354,9 @@ impl App {
             .filter(|b| self.timeline.checked.contains(&b.id))
             .cloned()
             .collect();
+        // Changes start from what is stored now: a block that is being
+        // recorded has grown since the list was drawn.
+        let ids: Vec<BlockId> = selected.iter().map(|b| b.id).collect();
         if clear {
             self.timeline.checked.clear();
         }
@@ -361,13 +364,19 @@ impl App {
             self.dialog = Some(Dialog::tags(selected.iter().map(|b| b.id).collect()));
         }
         if merge {
-            match edit::merge(&selected) {
+            let stored: Vec<Block> = match self.shared.store.lock() {
+                Ok(mut store) => ids.iter().filter_map(|id| store.get(*id)).collect(),
+                Err(_) => Vec::new(),
+            };
+            match edit::merge(&stored) {
                 Ok((merged, remove)) => {
                     let done = self.store_write(|store| {
+                        // The merged block first: a failure must not lose time.
+                        store.put(&merged)?;
                         for id in &remove {
                             store.delete(*id)?;
                         }
-                        store.put(&merged)
+                        Ok(())
                     });
                     if done.is_some() {
                         self.timeline.checked.clear();
@@ -387,11 +396,13 @@ impl App {
         }
         if let Some(value) = project {
             let done = self.store_write(|store| {
-                for b in &selected {
-                    store.put(&Block {
-                        project: value.clone(),
-                        ..b.clone()
-                    })?;
+                for id in &ids {
+                    if let Some(b) = store.get(*id) {
+                        store.put(&Block {
+                            project: value.clone(),
+                            ..b
+                        })?;
+                    }
                 }
                 Ok(())
             });
@@ -401,11 +412,13 @@ impl App {
         }
         if let Some(value) = category {
             let done = self.store_write(|store| {
-                for b in &selected {
-                    store.put(&Block {
-                        category: value.clone(),
-                        ..b.clone()
-                    })?;
+                for id in &ids {
+                    if let Some(b) = store.get(*id) {
+                        store.put(&Block {
+                            category: value.clone(),
+                            ..b
+                        })?;
+                    }
                 }
                 Ok(())
             });
@@ -698,17 +711,16 @@ impl App {
                 ));
             }
             RowAction::Label(id, label) => {
-                let block = find(id);
-                if self.control_available() {
-                    self.send(Cmd::LabelAway {
-                        id,
-                        label: Some(label),
-                    });
-                }
-                if let Some(mut b) = block {
-                    b.away = label;
-                    self.store_write(|store| store.put(&b));
-                }
+                self.store_write(|store| {
+                    crate::engine::label_away(store, id, Some(label), "", None)
+                });
+                // Also takes it off the list of absences to ask about.
+                self.send(Cmd::LabelAway {
+                    id,
+                    label: Some(label),
+                    note: String::new(),
+                    project: None,
+                });
             }
         }
     }

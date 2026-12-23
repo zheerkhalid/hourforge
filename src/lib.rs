@@ -10,6 +10,7 @@ pub mod edit;
 pub mod engine;
 pub mod export;
 pub mod icons;
+pub mod live;
 pub mod model;
 pub mod rules;
 pub mod selftest;

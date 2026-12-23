@@ -6,7 +6,27 @@ use crate::model::{
     Score, OTHER,
 };
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Settings files that exist but could not be read (locked, no access).
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Reads a file, waiting a moment when another program (a backup, a virus
+/// scanner) has it open.
+fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -259,7 +279,7 @@ impl Settings {
     /// `settings.damaged.json`: the next save would otherwise replace the
     /// user's categories, rules and projects with the defaults for good.
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = match std::fs::read(Self::path(dir)) {
+        let mut s: Settings = match read_patiently(&Self::path(dir)) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(settings) => settings,
                 Err(_) => {
@@ -267,7 +287,16 @@ impl Settings {
                     Settings::default()
                 }
             },
-            Err(_) => Settings::default(),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    // It exists but another program keeps it locked. The next
+                    // save must set it aside instead of replacing it.
+                    if let Ok(mut unread) = UNREAD.lock() {
+                        unread.push(Self::path(dir));
+                    }
+                }
+                Settings::default()
+            }
         };
         s.repair();
         s
@@ -284,8 +313,86 @@ impl Settings {
         std::fs::create_dir_all(dir)?;
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let tmp = dir.join("settings.json.tmp");
-        std::fs::write(&tmp, json)?;
+        {
+            // Synced before the rename: a power cut must not leave an empty file.
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        if let Ok(mut unread) = UNREAD.lock() {
+            let path = Self::path(dir);
+            if unread.contains(&path) {
+                match std::fs::rename(&path, Self::damaged_path(dir)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => unread.retain(|p| *p != path),
+                }
+            }
+        }
         std::fs::rename(&tmp, Self::path(dir))
+    }
+
+    /// Adds what `other` (the settings in a backup) has and these do not:
+    /// categories, rules, projects, goals, private programs and redactions.
+    /// Nothing here is changed or removed. Returns how many were added.
+    pub fn add_missing(&mut self, other: &Settings) -> usize {
+        let mut added = 0;
+        for c in &other.categories {
+            if self.category(&c.id).is_none() {
+                // Before "Other", like categories made by hand.
+                let at = self.categories.len().saturating_sub(1);
+                self.categories.insert(at, c.clone());
+                added += 1;
+            }
+        }
+        for p in &other.projects {
+            if self.project(&p.id).is_none() {
+                self.projects.push(p.clone());
+                added += 1;
+            }
+        }
+        // A program or text that has a rule here keeps it.
+        let rules: Vec<Rule> = other
+            .rules
+            .iter()
+            .filter(|r| {
+                !self
+                    .rules
+                    .iter()
+                    .any(|x| x.field == r.field && x.pattern.eq_ignore_ascii_case(&r.pattern))
+            })
+            .cloned()
+            .collect();
+        added += rules.len();
+        self.rules.splice(0..0, rules);
+        for g in &other.goals {
+            if !self
+                .goals
+                .iter()
+                .any(|x| x.target == g.target && x.limit == g.limit)
+            {
+                self.goals.push(g.clone());
+                added += 1;
+            }
+        }
+        for a in &other.privacy.private_apps {
+            if !self.privacy.private_apps.iter().any(|x| x.exe == a.exe) {
+                self.privacy.private_apps.push(a.clone());
+                added += 1;
+            }
+        }
+        for r in &other.privacy.redactions {
+            if !self
+                .privacy
+                .redactions
+                .iter()
+                .any(|x| x.pattern == r.pattern)
+            {
+                self.privacy.redactions.push(r.clone());
+                added += 1;
+            }
+        }
+        self.repair();
+        added
     }
 
     /// Makes the settings consistent: sane numbers, every built-in category
@@ -422,6 +529,71 @@ mod tests {
             b"{ not json"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_settings_file_is_not_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("hourforge-locked-{}", crate::model::new_id()));
+        let mine = Settings {
+            idle_minutes: 11,
+            ..Default::default()
+        };
+        mine.save(&dir).unwrap();
+        {
+            let _locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(Settings::path(&dir))
+                .unwrap();
+            assert_eq!(Settings::load(&dir), Settings::default());
+            // Still locked: the save fails and is reported, nothing is lost.
+            assert!(Settings::default().save(&dir).is_err());
+        }
+        Settings::default().save(&dir).unwrap();
+        let kept: Settings =
+            serde_json::from_slice(&std::fs::read(Settings::damaged_path(&dir)).unwrap()).unwrap();
+        assert_eq!(kept, mine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_from_a_backup_only_add() {
+        let mut old = Settings::default();
+        old.projects.push(Project {
+            id: "atlas".into(),
+            name: "Atlas".into(),
+            ..Default::default()
+        });
+        old.categories.insert(
+            0,
+            Category {
+                id: "research".into(),
+                name: "Research".into(),
+                color: PALETTE[9],
+                score: Score::Productive,
+                builtin: false,
+            },
+        );
+        for (pattern, category) in [("lab.exe", "research"), ("code.exe", "games")] {
+            old.rules.insert(
+                0,
+                Rule {
+                    field: Field::Exe,
+                    pattern: pattern.into(),
+                    category: category.into(),
+                    enabled: true,
+                },
+            );
+        }
+        let mut here = Settings::default();
+        let rules = here.rules.len();
+        assert_eq!(here.add_missing(&old), 3);
+        assert_eq!(here.rules.len(), rules + 1);
+        assert_eq!(here.rules[0].pattern, "lab.exe");
+        assert_eq!(here.categories.last().unwrap().id, OTHER);
+        assert!(here.project("atlas").is_some());
+        assert_eq!(here.add_missing(&old), 0);
     }
 
     /// A settings file as version 1.0.0 wrote it has none of the newer

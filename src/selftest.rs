@@ -289,7 +289,9 @@ fn run_in(dir: &Path) -> Result<Vec<String>, String> {
         store.range(day_start, day_end) == before,
     )?;
     let backup = dir.join("day.hfbackup");
-    let n = store.backup(&backup).map_err(|e| e.to_string())?;
+    let n = store
+        .backup(&backup, Some(&settings))
+        .map_err(|e| e.to_string())?;
     eq(&mut log, "blocks in the backup", n, before.len())?;
     let mut copy = Store::in_memory();
     let imported = copy.import(&backup).map_err(|e| e.to_string())?;
@@ -303,6 +305,11 @@ fn run_in(dir: &Path) -> Result<Vec<String>, String> {
         &mut log,
         "the restored copy is identical",
         copy.range(day_start, day_end) == before,
+    )?;
+    check(
+        &mut log,
+        "the backup carries the categories, rules and projects",
+        Store::backup_settings(&backup).is_some_and(|s| s == settings),
     )?;
     let read_only = Store::open_read_only(dir).map_err(|e| e.to_string());
     check(

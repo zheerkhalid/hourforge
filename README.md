@@ -21,7 +21,7 @@ HourForge quietly records which apps, windows and sites you work in and for how 
   <img alt="Overhead" src="https://img.shields.io/badge/background%20CPU-about%200.03%25-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-126%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-138%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -48,7 +48,7 @@ HourForge quietly records which apps, windows and sites you work in and for how 
 ### ⏱️ Automatic tracking
 - Records the app and window you are working in, with no timers to remember
 - Website **domain** for browsers
-- Notices when you are away, and asks what you were doing when you return (meeting, break, call, or discard)
+- Notices when you are away, and asks what you were doing when you return (meeting, break, call, or discard), with a note and a project
 - Handles lock, sleep and sign-out
 - Runs in the tray; about 0.03 % of one processor core in the background
 
@@ -105,7 +105,7 @@ HourForge quietly records which apps, windows and sites you work in and for how 
 - Timesheet export per project, and an **invoice** to print or save as PDF
 - Calendar file (.ics) of your worked time for Outlook or Google Calendar
 - Command line: `HourForge.exe --export week --format csv`
-- Backup and import of your data
+- Backup and import of your data, rules, projects and settings
 
 </td>
 </tr>
@@ -120,7 +120,7 @@ HourForge quietly records which apps, windows and sites you work in and for how 
 </tr>
 </table>
 
-New in 1.1.0: see the [**changelog**](CHANGELOG.md).
+New in 1.2.0: see the [**changelog**](CHANGELOG.md).
 
 ## 🖼️ Screenshots
 

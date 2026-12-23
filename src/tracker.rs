@@ -7,7 +7,8 @@
 //! one bookkeeping pass a minute. No polling loops, no network.
 
 use crate::engine::{Cmd, Control, Returned, RunningFocus, RunningTimer, Shared, Status};
-use crate::model::{new_id, AwayLabel, Block, DomainSource, GoalTarget, Kind, TrackState};
+use crate::live::{LiveBlock, Outcome};
+use crate::model::{new_id, AwayLabel, Block, DomainSource, Goal, GoalTarget, Kind, TrackState};
 use crate::rules::{Classifier, PrivacyFilter, Sanitized};
 use crate::sessions::{Config, Event, Out, Sample, SessionBuilder};
 use crate::settings::{ReturnPrompt, Settings};
@@ -17,8 +18,9 @@ use crate::{digest, domain, spans, uia, winfo};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -43,11 +45,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, KillTimer, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, HMENU, HTCAPTION, HWND_TOPMOST,
-    IDI_APPLICATION, LWA_ALPHA, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, HMENU, HTCAPTION, HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUERYENDSESSION,
@@ -157,7 +160,20 @@ struct Persisted {
     /// First day of the week in which the weekly summary was last shown.
     #[serde(default)]
     weekly_shown: Option<i32>,
+    /// Goals and limits already announced, with the day they were.
+    #[serde(default)]
+    alerted: HashSet<(i32, String)>,
 }
+
+/// Names a goal by what it asks for, so that a changed limit is announced
+/// again and a reordered list is not.
+fn goal_key(goal: &Goal) -> String {
+    format!("{:?}|{}|{}", goal.target, goal.minutes, goal.limit)
+}
+
+/// How long "no site found" is believed for an unchanged window title: the
+/// address bar may only have been busy, or being typed in.
+const DOMAIN_RETRY_SECS: i64 = 10;
 
 struct State {
     window: isize,
@@ -168,6 +184,17 @@ struct State {
     privacy: PrivacyFilter,
     classifier: Classifier,
     builder: SessionBuilder,
+    /// How the open block, the timer and the focus session are stored.
+    live: LiveBlock,
+    live_timer: LiveBlock,
+    live_focus: LiveBlock,
+    /// Finished blocks that could not be written yet (a full disk).
+    unsaved: Vec<Block>,
+    /// Why the last write failed; `None` when it worked.
+    save_error: Option<String>,
+    /// When the user was last told about it.
+    save_warned: i64,
+    hotkey_taken: bool,
     tz: Tz,
     commands: Receiver<Cmd>,
     requests: Sender<UiRequest>,
@@ -185,14 +212,14 @@ struct State {
 
     /// The last foreground window looked at: (hwnd, pid) -> program.
     last_fg: Option<winfo::Foreground>,
-    /// (hwnd, title) the cached domain belongs to.
-    last_domain: Option<(isize, String, String)>,
+    /// (hwnd, title, site, when it was looked up).
+    last_domain: Option<(isize, String, String, i64)>,
     app: String,
     exe: String,
 
     tray: bool,
     today_secs: i64,
-    alerted: HashSet<(i32, usize)>,
+    alerted: HashSet<(i32, String)>,
     /// Since when the user has been active without a real break.
     active_since: Option<i64>,
     break_reminded: bool,
@@ -233,26 +260,204 @@ fn session_config(settings: &Settings) -> Config {
 }
 
 impl State {
+    fn new(
+        window: isize,
+        shared: Arc<Shared>,
+        settings: Settings,
+        options: Options,
+        commands: Receiver<Cmd>,
+        requests: Sender<UiRequest>,
+        persisted: Persisted,
+    ) -> State {
+        let tz = Tz::System;
+        State {
+            window,
+            indicator: 0,
+            privacy: PrivacyFilter::new(&settings),
+            classifier: Classifier::new(&settings),
+            builder: SessionBuilder::new(session_config(&settings), tz.clone()),
+            live: LiveBlock::default(),
+            live_timer: LiveBlock::default(),
+            live_focus: LiveBlock::default(),
+            unsaved: Vec::new(),
+            save_error: None,
+            save_warned: 0,
+            hotkey_taken: false,
+            tz,
+            shared,
+            settings,
+            options,
+            commands,
+            requests,
+            uia: None,
+            uia_tried: false,
+            paused_until: None,
+            locked: false,
+            asleep: false,
+            timer: None,
+            focus: None,
+            returned: Vec::new(),
+            last_away: None,
+            last_fg: None,
+            last_domain: None,
+            app: String::new(),
+            exe: String::new(),
+            tray: false,
+            today_secs: 0,
+            alerted: persisted.alerted,
+            active_since: None,
+            break_reminded: false,
+            retention_day: i32::MIN,
+            weekly_shown: persisted.weekly_shown,
+            notify_page: None,
+            apps_dirty: false,
+            indicator_text: String::new(),
+            indicator_color: 0,
+        }
+    }
+
     fn store_apply(&mut self, outs: Vec<Out>, now: i64) {
         if outs.is_empty() {
             return;
         }
         let mut returned = Vec::new();
+        let mut result = Ok(());
         if let Ok(mut store) = self.shared.store.lock() {
             for out in outs {
                 match out {
-                    Out::Put(block) => {
-                        let _ = store.put(&block);
-                    }
+                    Out::Put(block) => match self.live.put(&mut store, &block) {
+                        Ok(Outcome::Written) => self.unsaved.retain(|b| b.id != block.id),
+                        Ok(Outcome::Removed) => {
+                            // Deleted in the window: only what follows counts.
+                            if self.builder.current().is_some_and(|b| b.id == block.id) {
+                                self.builder.restart(now);
+                            }
+                        }
+                        Err(e) => {
+                            self.unsaved.retain(|b| b.id != block.id);
+                            self.unsaved.push(block);
+                            result = Err(e);
+                        }
+                    },
                     Out::Delete(id) => {
-                        let _ = store.delete(id);
+                        self.unsaved.retain(|b| b.id != id);
+                        if let Err(e) = self.live.delete(&mut store, id) {
+                            result = Err(e);
+                        }
                     }
-                    Out::Returned { id, start, end } => returned.push(Returned { id, start, end }),
+                    Out::Returned { id, start, end } => {
+                        if let Some(id) = self.live.stored_id(id) {
+                            returned.push(Returned { id, start, end });
+                        }
+                    }
                 }
             }
         }
+        self.note_write(result);
         for r in returned {
             self.on_returned(r, now);
+        }
+    }
+
+    /// Remembers whether writing works. The first failure is announced: time
+    /// that is not saved must not go unnoticed.
+    fn note_write<T>(&mut self, result: io::Result<T>) {
+        match result {
+            Ok(_) => {
+                if self.unsaved.is_empty() {
+                    self.save_error = None;
+                }
+            }
+            Err(e) => {
+                let now = timeutil::now();
+                if (now - self.save_warned).abs() >= 3600 {
+                    self.save_warned = now;
+                    self.notify(
+                        "Time is not being saved",
+                        "HourForge cannot write to its data folder. Is the disk full? It keeps trying.",
+                    );
+                }
+                self.save_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Writes the finished blocks that failed earlier.
+    fn retry_unsaved(&mut self) {
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let mut result = Ok(());
+        let shared = self.shared.clone();
+        if let Ok(mut store) = shared.store.lock() {
+            while let Some(block) = self.unsaved.first() {
+                // The start of it may be stored and edited since: keep that.
+                let block = match store.get(block.id) {
+                    Some(stored) => Block {
+                        end: block.end.max(stored.end),
+                        ..stored
+                    },
+                    None => block.clone(),
+                };
+                if let Err(e) = store.put(&block) {
+                    result = Err(e);
+                    break;
+                }
+                self.unsaved.remove(0);
+            }
+        }
+        self.note_write(result);
+    }
+
+    /// The window changed stored blocks: if what is being recorded right now
+    /// was deleted, start over from this moment.
+    fn recheck(&mut self, now: i64) {
+        let shared = self.shared.clone();
+        let (mut timer_gone, mut focus_gone) = (false, false);
+        if let Ok(mut store) = shared.store.lock() {
+            if let Some(id) = self.live.check(&mut store) {
+                if self.builder.current().is_some_and(|b| b.id == id) {
+                    self.builder.restart(now);
+                }
+            }
+            timer_gone = self.live_timer.check(&mut store).is_some();
+            focus_gone = self.live_focus.check(&mut store).is_some();
+        }
+        if timer_gone {
+            self.restart_timer(now);
+        }
+        if focus_gone {
+            self.restart_focus(now);
+        }
+        self.adopt_timer_edits();
+        self.publish();
+    }
+
+    fn restart_timer(&mut self, now: i64) {
+        if let Some(t) = self.timer.as_mut() {
+            t.id = new_id();
+            t.start = now;
+        }
+    }
+
+    fn restart_focus(&mut self, now: i64) {
+        if let Some(f) = self.focus.as_mut() {
+            f.id = new_id();
+            f.start = now.min(f.until);
+        }
+    }
+
+    /// The task or project of the running timer was edited in the timeline.
+    fn adopt_timer_edits(&mut self) {
+        let Some(timer) = self.timer.as_mut() else {
+            return;
+        };
+        if let Ok(mut store) = self.shared.store.lock() {
+            if let Some(b) = self.live_timer.stored(&mut store) {
+                timer.task = b.title;
+                timer.project = b.project;
+                timer.start = b.start;
+            }
         }
     }
 
@@ -267,8 +472,10 @@ impl State {
                     if let (Some(mut first), Some(second)) = (store.get(last.id), store.get(r.id)) {
                         if first.away == second.away {
                             first.end = second.end;
-                            let _ = store.put(&first);
-                            let _ = store.delete(second.id);
+                            // Only drop the second when the first covers it.
+                            if store.put(&first).is_ok() {
+                                let _ = store.delete(second.id);
+                            }
                             r = Returned {
                                 id: first.id,
                                 start: first.start,
@@ -417,8 +624,10 @@ impl State {
     }
 
     fn domain_for(&mut self, window: isize, title: &str, source: DomainSource) -> String {
-        if let Some((w, t, d)) = &self.last_domain {
-            if *w == window && t == title {
+        let now = timeutil::now();
+        if let Some((w, t, d, at)) = &self.last_domain {
+            let fresh = !d.is_empty() || (0..DOMAIN_RETRY_SECS).contains(&(now - at));
+            if *w == window && t == title && fresh {
                 return d.clone();
             }
         }
@@ -441,7 +650,7 @@ impl State {
         // Only remember answers from the address bar, or misses: a guess from
         // the title is retried on the next sample (the bar may have been busy).
         if from_bar || site.is_empty() {
-            self.last_domain = Some((window, title.to_string(), site.clone()));
+            self.last_domain = Some((window, title.to_string(), site.clone(), now));
         }
         site
     }
@@ -522,13 +731,17 @@ impl State {
                 timer: self.timer.clone(),
                 focus: self.focus.clone(),
                 returned: self.returned.clone(),
+                save_error: self.save_error.clone(),
+                hotkey_taken: self.hotkey_taken,
             };
             changed = status.state != next.state
                 || status.app != next.app
                 || status.paused_until != next.paused_until
                 || status.timer != next.timer
                 || status.focus != next.focus
-                || status.returned != next.returned;
+                || status.returned != next.returned
+                || status.save_error != next.save_error
+                || status.hotkey_taken != next.hotkey_taken;
             *status = next;
         }
         if changed {
@@ -561,6 +774,7 @@ impl State {
         let data = Persisted {
             paused_until: self.paused_until,
             weekly_shown: self.weekly_shown,
+            alerted: self.alerted.clone(),
         };
         if let Ok(json) = serde_json::to_vec(&data) {
             let _ = std::fs::write(self.shared.dir.join("state.json"), json);
@@ -575,35 +789,24 @@ impl State {
             task,
             project,
         };
-        self.put_overlay(
-            Kind::Timer,
-            timer.id,
-            timer.start,
-            now,
-            &timer.task,
-            &timer.project,
-        );
         self.timer = Some(timer);
+        self.put_timer(now);
         self.publish();
     }
 
     fn stop_timer(&mut self, now: i64) -> Option<i64> {
+        self.timer.as_ref()?;
+        self.put_timer(now);
         let timer = self.timer.take()?;
         if now - timer.start < 5 {
             // Started by mistake: leave no trace.
+            let mut result = Ok(());
             if let Ok(mut store) = self.shared.store.lock() {
-                let _ = store.delete(timer.id);
+                result = self.live_timer.delete(&mut store, timer.id);
             }
-        } else {
-            self.put_overlay(
-                Kind::Timer,
-                timer.id,
-                timer.start,
-                now,
-                &timer.task,
-                &timer.project,
-            );
+            self.note_write(result);
         }
+        self.live_timer = LiveBlock::default();
         self.publish();
         Some(now - timer.start)
     }
@@ -615,23 +818,25 @@ impl State {
             start: now,
             until: now + minutes.clamp(1, 600) as i64 * 60,
         };
-        self.put_overlay(Kind::Focus, focus.id, focus.start, now, "", &None);
         self.focus = Some(focus);
+        self.put_focus(now);
         self.publish();
     }
 
     fn finish_focus(&mut self, now: i64, completed: bool) {
+        self.put_focus(now);
         let Some(focus) = self.focus.take() else {
             return;
         };
         let end = now.min(focus.until).max(focus.start);
         if end - focus.start < 30 {
+            let mut result = Ok(());
             if let Ok(mut store) = self.shared.store.lock() {
-                let _ = store.delete(focus.id);
+                result = self.live_focus.delete(&mut store, focus.id);
             }
-        } else {
-            self.put_overlay(Kind::Focus, focus.id, focus.start, end, "", &None);
+            self.note_write(result);
         }
+        self.live_focus = LiveBlock::default();
         if completed {
             self.notify(
                 "Focus session complete",
@@ -645,44 +850,64 @@ impl State {
         self.publish();
     }
 
-    fn put_overlay(
-        &self,
-        kind: Kind,
-        id: u64,
-        start: i64,
-        end: i64,
-        title: &str,
-        project: &Option<String>,
-    ) {
+    /// Writes the running timer up to `now`.
+    fn put_timer(&mut self, now: i64) {
+        let Some(t) = &self.timer else { return };
         let block = Block {
-            id,
-            start,
-            end,
-            kind,
-            title: title.to_string(),
-            project: project.clone(),
+            id: t.id,
+            start: t.start,
+            end: now,
+            kind: Kind::Timer,
+            title: t.task.clone(),
+            project: t.project.clone(),
             ..Default::default()
         };
-        if let Ok(mut store) = self.shared.store.lock() {
-            let _ = store.put(&block);
+        let result = match self.shared.store.lock() {
+            Ok(mut store) => self.live_timer.put(&mut store, &block),
+            Err(_) => return,
+        };
+        if matches!(result, Ok(Outcome::Removed)) {
+            self.restart_timer(now);
         }
+        self.note_write(result);
+        self.adopt_timer_edits();
     }
 
-    fn label_away(&mut self, id: u64, label: Option<AwayLabel>) {
-        self.returned.retain(|r| r.id != id);
-        if let Ok(mut store) = self.shared.store.lock() {
-            match label {
-                None => {
-                    let _ = store.delete(id);
-                }
-                Some(label) => {
-                    if let Some(mut block) = store.get(id) {
-                        block.away = label;
-                        let _ = store.put(&block);
-                    }
-                }
-            }
+    /// Writes the running focus session up to `now`.
+    fn put_focus(&mut self, now: i64) {
+        let Some(f) = &self.focus else { return };
+        let block = Block {
+            id: f.id,
+            start: f.start,
+            end: now.min(f.until).max(f.start),
+            kind: Kind::Focus,
+            ..Default::default()
+        };
+        let result = match self.shared.store.lock() {
+            Ok(mut store) => self.live_focus.put(&mut store, &block),
+            Err(_) => return,
+        };
+        if matches!(result, Ok(Outcome::Removed)) {
+            self.restart_focus(now);
         }
+        self.note_write(result);
+    }
+
+    fn label_away(
+        &mut self,
+        id: u64,
+        label: Option<AwayLabel>,
+        note: &str,
+        project: Option<String>,
+    ) {
+        let result = match self.shared.store.lock() {
+            Ok(mut store) => crate::engine::label_away(&mut store, id, label, note, project),
+            Err(_) => return,
+        };
+        if result.is_ok() {
+            self.returned.retain(|r| r.id != id);
+        }
+        self.note_write(result);
         self.publish();
     }
 
@@ -715,7 +940,13 @@ impl State {
                 }
                 Cmd::StartFocus { minutes } => self.start_focus(minutes, now),
                 Cmd::StopFocus => self.finish_focus(now, false),
-                Cmd::LabelAway { id, label } => self.label_away(id, label),
+                Cmd::LabelAway {
+                    id,
+                    label,
+                    note,
+                    project,
+                } => self.label_away(id, label, &note, project),
+                Cmd::Recheck => self.recheck(now),
                 Cmd::Settings(settings) => self.apply_settings(*settings),
                 Cmd::Flush => self.flush(),
             }
@@ -723,9 +954,13 @@ impl State {
     }
 
     fn flush(&mut self) {
-        if let Ok(mut store) = self.shared.store.lock() {
-            let _ = store.flush();
-        }
+        self.retry_unsaved();
+        let result = match self.shared.store.lock() {
+            Ok(mut store) => store.flush(),
+            Err(_) => Ok(()),
+        };
+        // An unwritten block stays the reason shown, whatever the flush says.
+        self.note_write(result);
         if self.apps_dirty {
             self.apps_dirty = false;
             crate::engine::save_apps(&self.shared);
@@ -735,12 +970,8 @@ impl State {
     /// Once a minute: checkpoints, totals, goals, reminders, housekeeping.
     fn minute(&mut self) {
         let now = timeutil::now();
-        if let Some(t) = &self.timer {
-            self.put_overlay(Kind::Timer, t.id, t.start, now, &t.task, &t.project);
-        }
-        if let Some(f) = &self.focus {
-            self.put_overlay(Kind::Focus, f.id, f.start, now.min(f.until), "", &None);
-        }
+        self.put_timer(now);
+        self.put_focus(now);
         let day = self.tz.day_of(now);
         let (from, to) = self.tz.day_bounds(day);
         let blocks = match self.shared.store.lock() {
@@ -756,19 +987,23 @@ impl State {
             self.retention_day = day;
             self.alerted.retain(|(d, _)| *d == day);
             if self.settings.retention_days > 0 {
-                if let Ok(mut store) = self.shared.store.lock() {
-                    let _ = store.apply_retention(self.settings.retention_days, now);
-                }
+                let result = match self.shared.store.lock() {
+                    Ok(mut store) => store.apply_retention(self.settings.retention_days, now),
+                    Err(_) => Ok(0),
+                };
+                self.note_write(result);
             }
         }
         self.flush();
+        self.publish();
         self.update_tip();
         self.refresh_indicator();
     }
 
     fn check_goals(&mut self, day: i32, flat: &[spans::Span]) {
-        for (index, goal) in self.settings.goals.clone().iter().enumerate() {
-            if !goal.alert || goal.minutes == 0 || self.alerted.contains(&(day, index)) {
+        for goal in &self.settings.goals.clone() {
+            let key = (day, goal_key(goal));
+            if !goal.alert || goal.minutes == 0 || self.alerted.contains(&key) {
                 continue;
             }
             let (secs, name) = match &goal.target {
@@ -801,7 +1036,8 @@ impl State {
             if secs < goal.minutes as i64 * 60 {
                 continue;
             }
-            self.alerted.insert((day, index));
+            self.alerted.insert(key);
+            self.persist();
             let amount = timeutil::fmt_dur(goal.minutes as i64 * 60);
             if goal.limit {
                 self.notify(
@@ -940,18 +1176,20 @@ impl State {
 
     fn register_hotkey(&mut self) {
         // SAFETY: registering a hotkey on our own window.
+        self.hotkey_taken = false;
         unsafe {
             let _ = UnregisterHotKey(hwnd(self.window), HOTKEY_ID);
             if !self.options.hotkey {
                 return;
             }
             if let Some(h) = parse_hotkey(&self.settings.hotkey) {
-                let _ = RegisterHotKey(
+                self.hotkey_taken = RegisterHotKey(
                     hwnd(self.window),
                     HOTKEY_ID,
                     HOT_KEY_MODIFIERS(h.modifiers) | MOD_NOREPEAT,
                     h.vk,
-                );
+                )
+                .is_err();
             }
         }
     }
@@ -1144,6 +1382,16 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Reading an address bar can deliver messages in the middle of a sample.
+    // Those that would be lost are handled right after it.
+    if matches!(
+        msg,
+        WM_COMMANDS | WM_HOTKEY | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+    ) && STATE.with(|cell| cell.try_borrow_mut().is_err())
+    {
+        DEFERRED.with(|d| d.borrow_mut().push((msg, wparam.0, lparam.0)));
+        return LRESULT(1);
+    }
     match msg {
         WM_TIMER => {
             match wparam.0 {
@@ -1294,6 +1542,8 @@ unsafe extern "system" fn wnd_proc(
 }
 
 thread_local! {
+    /// Messages that arrived while the state was in use.
+    static DEFERRED: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
     static OPEN_MESSAGE: RefCell<u32> = const { RefCell::new(0) };
     static TASKBAR_CREATED: RefCell<u32> = const { RefCell::new(0) };
 }
@@ -1387,6 +1637,23 @@ pub fn signal_running_instance(quit: bool) -> bool {
     }
 }
 
+/// Waits up to `ms` for window messages of this thread and handles them.
+fn pump_messages(ms: u32) {
+    // SAFETY: handles only messages of the calling thread.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut msg = MSG::default();
+        // Bounded, so that a flood of messages cannot hold the caller.
+        for _ in 0..1000 {
+            if !PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 impl Tracker {
     /// Starts tracking. `None` when the hidden window could not be created.
     pub fn start(shared: Arc<Shared>, settings: Settings, options: Options) -> Option<Tracker> {
@@ -1407,10 +1674,21 @@ impl Tracker {
     }
 
     /// Blocks until the tracker wants the window opened or the program ended.
+    ///
+    /// Handles window messages meanwhile: the window toolkit leaves windows
+    /// behind on this thread, and Windows calls the program "not responding"
+    /// when nobody answers for them.
     pub fn wait_request(&self) -> UiRequest {
-        match self.requests.lock() {
-            Ok(rx) => rx.recv().unwrap_or(UiRequest::Quit),
-            Err(_) => UiRequest::Quit,
+        loop {
+            pump_messages(200);
+            let Ok(rx) = self.requests.lock() else {
+                return UiRequest::Quit;
+            };
+            match rx.try_recv() {
+                Ok(request) => return request,
+                Err(TryRecvError::Disconnected) => return UiRequest::Quit,
+                Err(TryRecvError::Empty) => {}
+            }
         }
     }
 
@@ -1496,50 +1774,22 @@ fn thread_main(
         OPEN_MESSAGE.with(|m| *m.borrow_mut() = RegisterWindowMessageW(w!("HourForge.Open")));
         TASKBAR_CREATED.with(|m| *m.borrow_mut() = RegisterWindowMessageW(w!("TaskbarCreated")));
 
-        let tz = Tz::System;
         let persisted: Persisted = std::fs::read(shared.dir.join("state.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let now = timeutil::now();
-        let mut state = State {
-            window: window.0 as isize,
-            indicator: 0,
-            privacy: PrivacyFilter::new(&settings),
-            classifier: Classifier::new(&settings),
-            builder: SessionBuilder::new(session_config(&settings), tz.clone()),
-            tz,
+        let paused_until = persisted.paused_until;
+        let mut state = State::new(
+            window.0 as isize,
             shared,
             settings,
             options,
             commands,
             requests,
-            uia: None,
-            uia_tried: false,
-            paused_until: None,
-            locked: false,
-            asleep: false,
-            timer: None,
-            focus: None,
-            returned: Vec::new(),
-            last_away: None,
-            last_fg: None,
-            last_domain: None,
-            app: String::new(),
-            exe: String::new(),
-            tray: false,
-            today_secs: 0,
-            alerted: HashSet::new(),
-            active_since: None,
-            break_reminded: false,
-            retention_day: i32::MIN,
-            weekly_shown: persisted.weekly_shown,
-            notify_page: None,
-            apps_dirty: false,
-            indicator_text: String::new(),
-            indicator_color: 0,
-        };
-        if let Some(until) = persisted.paused_until.filter(|u| *u > now) {
+            persisted,
+        );
+        if let Some(until) = paused_until.filter(|u| *u > now) {
             state.pause(until, now);
         }
         state.minute();
@@ -1569,6 +1819,9 @@ fn thread_main(
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            for (msg, wparam, lparam) in DEFERRED.with(|d| d.take()) {
+                wnd_proc(window, msg, WPARAM(wparam), LPARAM(lparam));
+            }
         }
 
         // Tear down. The window is already destroyed.
@@ -1629,10 +1882,178 @@ mod tests {
         let new = Persisted {
             paused_until: None,
             weekly_shown: Some(20_766),
+            alerted: HashSet::from([(20_766, "x".to_string())]),
         };
         let json = serde_json::to_vec(&new).unwrap();
         let back: Persisted = serde_json::from_slice(&json).unwrap();
         assert_eq!(back.weekly_shown, Some(20_766));
+        assert_eq!(back.alerted.len(), 1);
+    }
+
+    /// A tracker without a window, a tray icon or a hotkey, in memory.
+    fn state() -> State {
+        let dir = std::env::temp_dir().join(format!("hourforge-tracker-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = Options {
+            tray: false,
+            hotkey: false,
+            sample_ms: 2000,
+        };
+        State::new(
+            0,
+            Arc::new(Shared::new(dir, crate::store::Store::in_memory())),
+            Settings::default(),
+            options,
+            channel().1,
+            channel().0,
+            Persisted::default(),
+        )
+    }
+
+    fn stored(s: &State) -> Vec<Block> {
+        s.shared.store.lock().unwrap().range(i64::MIN, i64::MAX)
+    }
+
+    fn tick(s: &mut State, t: i64) {
+        let fg = Some(Sample {
+            exe: "editor.exe".into(),
+            title: "doc".into(),
+            ..Default::default()
+        });
+        s.push(
+            Event::Tick {
+                t,
+                fg,
+                idle_secs: 0,
+                media: false,
+            },
+            t,
+        );
+    }
+
+    #[test]
+    fn deleting_recent_time_sticks_while_tracking_goes_on() {
+        let mut s = state();
+        let t = timeutil::now() - 10_000;
+        for i in 0..=10 {
+            tick(&mut s, t + i * 60);
+        }
+        s.shared
+            .store
+            .lock()
+            .unwrap()
+            .delete_range(t + 300, t + 601)
+            .unwrap();
+        s.recheck(t + 600);
+        for i in 11..=15 {
+            tick(&mut s, t + i * 60);
+        }
+        let times: Vec<(i64, i64)> = stored(&s)
+            .iter()
+            .map(|b| (b.start - t, b.end - t))
+            .collect();
+        assert_eq!(times, vec![(0, 300), (600, 900)]);
+        let _ = std::fs::remove_dir_all(&s.shared.dir);
+    }
+
+    #[test]
+    fn a_running_timer_keeps_edits_and_deletions() {
+        let mut s = state();
+        let t = timeutil::now() - 10_000;
+        s.start_timer("draft".into(), None, t);
+        s.put_timer(t + 60);
+        {
+            let mut store = s.shared.store.lock().unwrap();
+            let mut b = store.range(t, t + 60)[0].clone();
+            b.title = "final".into();
+            b.project = Some("atlas".into());
+            b.note = "n".into();
+            store.put(&b).unwrap();
+        }
+        s.recheck(t + 70);
+        assert_eq!(s.timer.as_ref().unwrap().task, "final");
+        s.put_timer(t + 120);
+        let b = stored(&s).remove(0);
+        assert_eq!((b.title.as_str(), b.note.as_str()), ("final", "n"));
+        assert_eq!(b.end, t + 120);
+        s.shared.store.lock().unwrap().delete(b.id).unwrap();
+        s.recheck(t + 130);
+        assert_eq!(s.stop_timer(t + 200), Some(70));
+        let left = stored(&s);
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].start, left[0].end), (t + 130, t + 200));
+        let _ = std::fs::remove_dir_all(&s.shared.dir);
+    }
+
+    #[test]
+    fn a_changed_limit_is_a_new_alert() {
+        let goal = Goal {
+            target: GoalTarget::Total,
+            minutes: 60,
+            limit: true,
+            alert: true,
+        };
+        let raised = Goal {
+            minutes: 90,
+            ..goal.clone()
+        };
+        assert_ne!(goal_key(&goal), goal_key(&raised));
+        assert_eq!(goal_key(&goal), goal_key(&goal.clone()));
+    }
+
+    /// Waiting for a request must answer window messages: a window of this
+    /// thread that nobody serves is shown as "Not responding".
+    #[test]
+    fn waiting_answers_window_messages() {
+        let (tx, rx) = channel::<UiRequest>();
+        let (window_tx, window_rx) = channel::<isize>();
+        let waiter = std::thread::spawn(move || {
+            // SAFETY: a hidden message-only window owned by this thread.
+            unsafe {
+                let window = CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE,
+                    HMENU::default(),
+                    HINSTANCE::default(),
+                    None,
+                )
+                .unwrap();
+                window_tx.send(window.0 as isize).unwrap();
+                let tracker = Tracker {
+                    window: 0,
+                    commands: Mutex::new(channel().0),
+                    requests: Mutex::new(rx),
+                    thread: Mutex::new(None),
+                };
+                let request = tracker.wait_request();
+                std::mem::forget(tracker);
+                let _ = DestroyWindow(window);
+                request
+            }
+        });
+        let window = window_rx.recv().unwrap();
+        // SAFETY: WM_NULL to our own window; gives up after three seconds.
+        let answered = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+                hwnd(window),
+                0,
+                WPARAM(0),
+                LPARAM(0),
+                windows::Win32::UI::WindowsAndMessaging::SMTO_NORMAL,
+                3000,
+                None,
+            )
+        };
+        tx.send(UiRequest::Open(None)).unwrap();
+        assert_eq!(waiter.join().unwrap(), UiRequest::Open(None));
+        assert_ne!(answered.0, 0, "the waiting thread did not answer");
     }
 
     #[test]

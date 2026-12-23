@@ -409,6 +409,20 @@ impl SessionBuilder {
         }
     }
 
+    /// The user removed the stored part of the open block: what follows is
+    /// recorded as a new block that starts at `t`.
+    pub fn restart(&mut self, t: i64) {
+        if let Some(o) = self.open.as_mut() {
+            let start = t.max(o.block.start);
+            o.block.id = new_id();
+            o.block.start = start;
+            o.block.end = start;
+            o.emitted_end = None;
+            o.emitted_at = start;
+            self.high_water = self.high_water.max(start);
+        }
+    }
+
     /// Feeds one event; returns what to store. Events must be pushed in the
     /// order they happened; an event whose time lies before the previous one
     /// (the clock was set back) must not corrupt anything.
@@ -662,6 +676,27 @@ mod tests {
             (v[2].end, v[3].start, v[3].end),
             (BASE + 30, BASE + 30, BASE + 40)
         );
+    }
+
+    #[test]
+    fn restart_begins_a_new_block() {
+        let mut b = builder();
+        let mut sink = Sink::default();
+        run(
+            &mut b,
+            &mut sink,
+            vec![tick(BASE, "one"), tick(BASE + 60, "one")],
+        );
+        let old = b.current().unwrap().id;
+        sink.blocks.clear(); // The user deleted it.
+        b.restart(BASE + 60);
+        run(
+            &mut b,
+            &mut sink,
+            vec![tick(BASE + 65, "one"), Event::Stop { t: BASE + 90 }],
+        );
+        assert_eq!(sink.shape(BASE), vec![row('a', "one", 60, 90)]);
+        assert!(!sink.blocks.contains_key(&old));
     }
 
     #[test]

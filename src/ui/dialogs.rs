@@ -15,6 +15,7 @@ use crate::model::{
     AwayLabel, Block, BlockId, Category, Field, Goal, GoalTarget, Kind, Project, Rule, Score,
 };
 use crate::settings::{Settings, PALETTE};
+use crate::store::Store;
 use crate::timeutil::{self, Day, Tz};
 use eframe::egui::{self, vec2, RichText, Sense, Ui};
 use std::path::PathBuf;
@@ -506,6 +507,15 @@ impl App {
                     store.compact()?;
                     Ok(n)
                 }) {
+                    if from <= 0 && to > self.now() {
+                        // Everything: also the list of programs ever seen.
+                        if let Ok(mut apps) = self.shared.apps.lock() {
+                            apps.clear();
+                        }
+                        if !self.demo {
+                            crate::engine::save_apps(&self.shared);
+                        }
+                    }
                     self.toast(
                         format!("Deleted everything in that range ({n} blocks changed)"),
                         false,
@@ -530,9 +540,16 @@ impl App {
             }
             ConfirmAction::ImportBackup(path) => {
                 if let Some(report) = self.store_write(|store| store.import(&path)) {
+                    let settings = Store::backup_settings(&path)
+                        .map_or(0, |saved| self.settings.add_missing(&saved));
+                    let extra = match settings {
+                        0 => String::new(),
+                        1 => "; 1 category, rule, project or other setting added".into(),
+                        n => format!("; {n} categories, rules, projects and other settings added"),
+                    };
                     self.toast(
                         format!(
-                            "Imported: {} new, {} replaced, {} unreadable",
+                            "Imported: {} new, {} replaced, {} unreadable{extra}",
                             report.added, report.replaced, report.skipped
                         ),
                         false,
@@ -622,6 +639,19 @@ impl App {
                 }
             },
         );
+        ui.add_space(12.0);
+        row(ui, "What was it?", |ui| {
+            text_field(ui, &mut self.away_note, "Optional", 330.0);
+        });
+        row(ui, "Project", |ui| {
+            project_combo(
+                ui,
+                "away-project",
+                &self.settings,
+                &mut self.away_project,
+                "None",
+            );
+        });
         ui.add_space(10.0);
         let mut later = false;
         widgets::button_row(ui, |ui| {
@@ -646,11 +676,14 @@ impl App {
         });
         if let Some(label) = answer {
             self.status.returned.remove(0);
-            if self.control_available() {
-                self.send(Cmd::LabelAway { id: r.id, label });
-            } else if let Ok(mut status) = self.shared.status.lock() {
-                status.returned.retain(|x| x.id != r.id);
-            }
+            let note = std::mem::take(&mut self.away_note);
+            let project = self.away_project.take();
+            self.send(Cmd::LabelAway {
+                id: r.id,
+                label,
+                note,
+                project,
+            });
             return self.status.returned.is_empty();
         }
         if later {
@@ -802,12 +835,29 @@ impl App {
         if end <= start && (eh, em) != (sh, sm) {
             end = self.tz.at(day + 1, eh, em);
         }
+        // The block as it is stored now: while it is being recorded it grows
+        // behind the open dialog.
+        let current = if d.is_new {
+            d.block.clone()
+        } else {
+            let stored = match self.shared.store.lock() {
+                Ok(mut store) => store.get(d.block.id),
+                Err(_) => None,
+            };
+            match stored {
+                Some(block) => block,
+                None => {
+                    self.toast("This block was deleted or merged meanwhile.", true);
+                    return true;
+                }
+            }
+        };
         // Keep the seconds of an untouched end so that nothing is lost.
         if !d.is_new && timeutil::fmt_hm(d.block.end, &self.tz) == d.end.trim() {
-            end = d.block.end;
+            end = current.end;
         }
         let start = if !d.is_new && timeutil::fmt_hm(d.block.start, &self.tz) == d.start.trim() {
-            d.block.start
+            current.start
         } else {
             start
         };
@@ -823,7 +873,7 @@ impl App {
             d.error = Some("A block can be at most 24 hours long.".into());
             return false;
         }
-        let mut block = d.block.clone();
+        let mut block = current;
         if d.is_new {
             block.id = crate::model::new_id();
         }
@@ -889,12 +939,21 @@ impl App {
             return false;
         };
         let at = self.tz.at(self.tz.day_of(d.block.start), h, m);
-        match edit::split(&d.block, at) {
+        let stored = match self.shared.store.lock() {
+            Ok(mut store) => store.get(d.block.id),
+            Err(_) => None,
+        };
+        let Some(stored) = stored else {
+            self.toast("This block was deleted or merged meanwhile.", true);
+            return true;
+        };
+        match edit::split(&stored, at) {
             Some((a, b)) => {
                 if self
                     .store_write(|store| {
-                        store.put(&a)?;
-                        store.put(&b)
+                        // The new half first: a failure must not lose it.
+                        store.put(&b)?;
+                        store.put(&a)
                     })
                     .is_some()
                 {

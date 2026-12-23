@@ -26,6 +26,7 @@
 //! be wider than the truth, never narrower), which keeps every query correct.
 
 use crate::model::{new_id, Block, BlockId};
+use crate::settings::Settings;
 use crate::timeutil::civil_from_days;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -559,7 +560,12 @@ impl Store {
             self.writer = Some((key, file));
         }
         if let Some((_, file)) = self.writer.as_mut() {
-            file.write_all(line)?;
+            if let Err(e) = file.write_all(line) {
+                // Part of the line may be on disk (a full disk). Opening the
+                // file again puts the next record on a line of its own.
+                self.writer = None;
+                return Err(e);
+            }
         }
         self.metas.entry(key).or_insert_with(Meta::empty).len += line.len() as u64;
         Ok(())
@@ -589,13 +595,14 @@ impl Store {
         } else {
             self.locate(block.id)
         };
+        self.append(target, &put_line(block)?)?;
         if let Some(old_key) = old {
             if old_key != target {
-                // The start moved to another month: the old file must forget it.
+                // The start moved to another month: the old file must forget
+                // it (after the new one has it, so that a failure loses nothing).
                 self.remove_from(block.id, old_key)?;
             }
         }
-        self.append(target, &put_line(block)?)?;
         if !self.is_disk() {
             self.loaded.entry(target).or_insert_with(|| Loaded {
                 blocks: HashMap::new(),
@@ -744,34 +751,45 @@ impl Store {
         if !self.is_disk() {
             return Ok(report);
         }
-        self.writer = None;
         let keys: Vec<MonthKey> = self.metas.keys().copied().collect();
         for key in keys {
-            let Some(path) = self.path(key) else { continue };
-            let file = read_month_file(&path)?;
-            self.damaged.insert(key, file.damaged);
-            report.bytes_before += file.len;
-            report.records_dropped += file.records + file.damaged - file.blocks.len();
-            if file.blocks.is_empty() {
-                let _ = fs::remove_file(&path);
-                self.metas.remove(&key);
-                self.loaded.remove(&key);
-                continue;
-            }
-            let mut bytes = Vec::with_capacity(file.len as usize);
-            for b in sorted(&file.blocks) {
-                bytes.extend_from_slice(&put_line(b)?);
-            }
-            write_atomic(&path, &bytes, true)?;
-            report.bytes_after += bytes.len() as u64;
-            self.metas
-                .insert(key, Meta::of(&file.blocks, bytes.len() as u64));
-            if let Some(l) = self.loaded.get_mut(&key) {
-                l.blocks = file.blocks;
-            }
+            self.compact_month(key, &mut report)?;
         }
         self.write_index()?;
         Ok(report)
+    }
+
+    fn compact_month(&mut self, key: MonthKey, report: &mut CompactReport) -> io::Result<()> {
+        let Some(path) = self.path(key) else {
+            return Ok(());
+        };
+        self.writer = None;
+        let file = read_month_file(&path)?;
+        self.damaged.insert(key, file.damaged);
+        report.bytes_before += file.len;
+        report.records_dropped += file.records + file.damaged - file.blocks.len();
+        if file.blocks.is_empty() {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+            self.metas.remove(&key);
+            self.loaded.remove(&key);
+            return Ok(());
+        }
+        let mut bytes = Vec::with_capacity(file.len as usize);
+        for b in sorted(&file.blocks) {
+            bytes.extend_from_slice(&put_line(b)?);
+        }
+        write_atomic(&path, &bytes, true)?;
+        report.bytes_after += bytes.len() as u64;
+        self.metas
+            .insert(key, Meta::of(&file.blocks, bytes.len() as u64));
+        if let Some(l) = self.loaded.get_mut(&key) {
+            l.blocks = file.blocks;
+        }
+        Ok(())
     }
 
     /// Deletes everything that ended more than `keep_days` days before `now`.
@@ -812,11 +830,16 @@ impl Store {
                             .collect()
                     })
                     .unwrap_or_default();
+                if old.is_empty() {
+                    continue;
+                }
                 for id in old {
                     self.remove_from(id, key)?;
                     self.forget(id);
                     removed += 1;
                 }
+                // Deleted means gone from the file too, not only marked.
+                self.compact_month(key, &mut CompactReport::default())?;
             }
         }
         if removed > 0 {
@@ -847,14 +870,20 @@ impl Store {
     /// The file starts with a header line
     /// (`{"format":"hourforge-backup","version":1,...}`) followed by one
     /// checksummed record per line, the same as in the data files.
-    pub fn backup(&mut self, to: &Path) -> io::Result<usize> {
+    ///
+    /// With `settings`, the header also carries the categories, rules,
+    /// projects and the rest of the settings (older versions ignore them).
+    pub fn backup(&mut self, to: &Path, settings: Option<&Settings>) -> io::Result<usize> {
         let total: usize = self.metas.values().map(|m| m.live).sum();
-        let header = serde_json::json!({
+        let mut header = serde_json::json!({
             "format": BACKUP_FORMAT,
             "version": 1,
             "blocks": total,
             "created": crate::timeutil::now(),
         });
+        if let Some(settings) = settings {
+            header["settings"] = serde_json::to_value(settings).map_err(io::Error::other)?;
+        }
         let mut bytes = format!("{header}\n").into_bytes();
         let mut count = 0;
         self.for_each_month(|blocks| {
@@ -866,6 +895,21 @@ impl Store {
         })?;
         write_atomic(to, &bytes, true)?;
         Ok(count)
+    }
+
+    /// The settings a backup file carries, if it has any.
+    pub fn backup_settings(from: &Path) -> Option<Settings> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        io::BufReader::new(File::open(from).ok()?)
+            .take(64 << 20)
+            .read_line(&mut line)
+            .ok()?;
+        let mut header: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        if header.get("format")?.as_str()? != BACKUP_FORMAT {
+            return None;
+        }
+        serde_json::from_value(header.get_mut("settings")?.take()).ok()
     }
 
     /// Merges a backup file into the store (blocks with the same id are replaced).
@@ -1354,6 +1398,10 @@ mod tests {
             assert_eq!(ids, vec![6, 4]);
             assert_eq!(s.apply_retention(30, now).unwrap(), 0);
             if disk {
+                // Not only marked as deleted: the text is gone from the file.
+                let log = fs::read(tmp.log("2026-10")).unwrap();
+                assert!(!log.windows(8).any(|w| w == b"edge out"));
+                assert!(log.windows(7).any(|w| w == b"edge in"));
                 assert!(!tmp.log("2026-06").exists());
                 drop(s);
                 let mut s = Store::open(&tmp.0).unwrap();
@@ -1450,7 +1498,7 @@ mod tests {
         assert!(ro.import(&path).is_err());
         ro.flush().unwrap();
         // A backup goes to a file of its own and is allowed.
-        assert_eq!(ro.backup(&tmp.0.join("copy.hfbackup")).unwrap(), 2);
+        assert_eq!(ro.backup(&tmp.0.join("copy.hfbackup"), None).unwrap(), 2);
         drop(ro);
         // Not a byte changed: no repairing newline, no index, no clean-up.
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -1478,7 +1526,7 @@ mod tests {
         s.put(&block(4, t + 300, t + 400, "deleted")).unwrap();
         s.delete(4).unwrap();
         let file = tmp.0.join("all.hfbackup");
-        assert_eq!(s.backup(&file).unwrap(), 3);
+        assert_eq!(s.backup(&file, None).unwrap(), 3);
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.lines().next().unwrap().contains("hourforge-backup"));
         assert_eq!(text.lines().count(), 4);
@@ -1492,7 +1540,7 @@ mod tests {
         let mut mem = Store::in_memory();
         assert_eq!(mem.import(&file).unwrap().added, 3);
         assert_eq!(all(&mut mem), all(&mut s));
-        assert_eq!(mem.backup(&tmp.0.join("mem.hfbackup")).unwrap(), 3);
+        assert_eq!(mem.backup(&tmp.0.join("mem.hfbackup"), None).unwrap(), 3);
 
         // Into a store with overlaps, from a file with damage in it.
         let mut other = Store::open(&tmp.0.join("c")).unwrap();

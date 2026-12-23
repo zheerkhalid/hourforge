@@ -189,6 +189,7 @@ impl App {
         let p = pal(ui);
         let demo = self.demo;
         let mut startup_error = None;
+        let hotkey_taken = self.status.hotkey_taken;
         widgets::card(ui, |ui| {
             widgets::section(ui, "Windows");
             let startup = *self
@@ -257,6 +258,15 @@ impl App {
                     )
                     .color(p.danger),
                 );
+            } else if hotkey_taken {
+                ui.label(
+                    RichText::new(
+                        Icon::WARNING.with(
+                            "Another program already uses this hotkey. Pick a different one.",
+                        ),
+                    )
+                    .color(p.danger),
+                );
             }
         });
         if let Some(e) = startup_error {
@@ -319,7 +329,7 @@ impl App {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     if widgets::ghost_button(ui, &Icon::SAVE.with("Back up…"))
-                        .on_hover_text("Write everything recorded into one file")
+                        .on_hover_text("Write everything recorded, with your categories, rules, projects and goals, into one file")
                         .clicked()
                     {
                         backup = true;
@@ -365,7 +375,10 @@ impl App {
                 .add_filter("HourForge backup", &["hfbackup"])
                 .save_file()
             {
-                if let Some(n) = self.store_write(|store| store.backup(&path)) {
+                if let Some(n) = {
+                    let settings = self.settings.clone();
+                    self.store_write(|store| store.backup(&path, Some(&settings)))
+                } {
                     self.toast(format!("Backed up {n} blocks to {}", path.display()), false);
                 }
             }
@@ -377,7 +390,7 @@ impl App {
             {
                 self.dialog = Some(Dialog::confirm(
                     "Import this backup?",
-                    "Blocks from the file are added to what is recorded here; blocks that exist in both are replaced by the file's version.",
+                    "Blocks from the file are added to what is recorded here; blocks that exist in both are replaced by the file's version. Categories, rules, projects, goals and privacy rules that are missing here are added; yours are not changed.",
                     "Import",
                     ConfirmAction::ImportBackup(path),
                 ));

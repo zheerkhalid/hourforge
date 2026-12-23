@@ -3,6 +3,28 @@
 What changed in each version of HourForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+Your recorded time and your settings are used as they are.
+
+### Added
+
+- **Say what you did while away.** The "Welcome back" question now has a text box and a project choice, so a meeting or call lands in the right project with a note, without opening the timeline.
+- **Backups contain your setup too.** A backup file now also holds your categories, rules, projects, goals and privacy rules. Importing it on a new PC adds what is missing there and leaves what you already have alone. Older versions can still read the file (they take the recorded time only).
+
+### Fixed
+
+- **Deleted time came back.** Deleting the last 15 minutes, an hour or the block being recorded was undone within a minute, because the tracker wrote that block again. What you delete now stays deleted.
+- **Changes to the current block were lost.** Notes, tags, a project or a category given to the block being recorded, or to a running timer, were wiped within a minute. Splitting or merging it was undone as well.
+- After the window was closed to the tray, Windows could show HourForge as "Not responding".
+- When the disk was full or the data folder could not be written, HourForge said nothing. It now tells you, shows it at the top of the window, keeps finished blocks in memory and writes them when it can.
+- A settings file that was locked by another program at start could be replaced by the default settings, losing rules and projects.
+- Settings are written so that a power cut cannot leave an empty file.
+- "Delete older data by itself" and the deletion of old months now remove the text from the data files at once, not only at the next clean-up. "Delete everything" also clears the list of programs seen.
+- The website of a tab could stay unknown when the address bar was busy at the first look.
+- Goal and limit notices were repeated after every restart, and raising a limit gave no new notice.
+- If another program already uses your timer hotkey, Settings now says so.
+
 ## [1.1.1] - 2026-12-19
 
 Your recorded time and your settings are used as they are.
@@ -52,5 +74,7 @@ First release.
 - Privacy tools: pause, private programs, title redaction, delete any range. No network requests at all.
 - CSV, JSON and HTML export, backup and import, and a command line.
 
+[1.2.0]: https://github.com/zheerkhalid/hourforge/releases/tag/v1.2.0
+[1.1.1]: https://github.com/zheerkhalid/hourforge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/zheerkhalid/hourforge/releases/tag/v1.1.0
 [1.0.0]: https://github.com/zheerkhalid/hourforge/releases/tag/v1.0.0
